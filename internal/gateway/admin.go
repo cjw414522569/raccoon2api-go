@@ -95,9 +95,16 @@ func public(a *account, cfg Config) obj {
 	m["recovery_attempts"] = a.recoveryAttempts
 	m["next_recovery_at"] = a.nextRecoveryAt
 	m["last_recovered_at"] = a.lastRecoveredAt
-	m["can_probe_recover"] = a.probeIssue(cfg, time.Now().Unix(), true) == nil
-	m["models"] = len(a.models)
 	now := time.Now()
+	issue := a.probeIssue(cfg, now.Unix(), true)
+	m["can_probe_recover"] = issue == nil
+	if issue != nil {
+		m["probe_block_reason"] = issue.Code
+	}
+	m["models"] = len(a.models)
+	if until := a.catalogDeniedUntil(cfg); until > now.Unix() {
+		m["catalog_denied_until"] = until
+	}
 	cooldowns := make(map[string]int64)
 	for model, until := range a.modelCooldowns {
 		if until > now.Unix() {
@@ -359,6 +366,7 @@ func (g *gateway) settings(m obj) error {
 		for _, a := range g.accounts {
 			a.version++
 			a.models = nil
+			a.catalogErr = nil
 		}
 	}
 	if s.Config.Stop && !g.cfg.Config.Stop {

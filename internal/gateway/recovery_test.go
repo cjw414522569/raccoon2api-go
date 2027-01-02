@@ -508,3 +508,26 @@ func TestRecoveryCreditMaintenance(t *testing.T) {
 		})
 	}
 }
+
+func TestManualProbeStateExplainsEligibility(t *testing.T) {
+	g := localAccounts(t)
+	a := g.accounts["one"]
+	checkState := func(reason string) {
+		t.Helper()
+		row := public(a, g.config())
+		if row["can_probe_recover"] != (reason == "") || str(row["probe_block_reason"]) != reason {
+			t.Fatalf("probe eligible=%v reason=%v, want reason %q", row["can_probe_recover"], row["probe_block_reason"], reason)
+		}
+	}
+	checkState("not_recoverable")
+	a.Hold, a.Reason = "review", "200114"
+	checkState("review_required")
+	a.Hold, a.Reason = "login", "invalid_refresh"
+	checkState("login_required")
+	a.Reason = "refresh_uncertain"
+	checkState("refresh_uncertain")
+	a.Reason, a.recoveryAttempts = "auth", defaultRecoveryAttempts
+	checkState("recovery_exhausted")
+	a.Hold, a.Reason, a.nextRecoveryAt = "credits", "", time.Now().Unix()+600
+	checkState("") // Manual probes need not wait for the scheduled scan.
+}

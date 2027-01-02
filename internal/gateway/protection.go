@@ -361,6 +361,16 @@ func (t *permit) observe(p *problem) {
 	if p.Status == 401 {
 		p.authVersion = t.version
 	}
+	// Scope this exception to the actual response, not to the caller of
+	// catalog: a token refresh or IAM confirmation can also return 200114.
+	if t.a != nil && t.kind == "catalog" && p.Code == "200114" {
+		if wait := t.g.config().ModelDeniedCooldown; wait > 0 {
+			t.g.audit(obj{"event": "limited", "request_id": t.requestID, "kind": t.kind, "account": t.a.UID, "status": p.Status, "code": p.Code, "background": t.background, "retry_after": wait})
+			p.Code, p.Message = "catalog_denied", "上游拒绝访问模型目录（200114），请稍后重试"
+			p.Handled, p.Wait = true, int64(wait)
+			return
+		}
+	}
 	if t.a != nil && (restricted(p.Code) || p.Status == 429 || p.Status == 402) {
 		p.clientModel = t.clientModel
 		t.g.penalizeModel(t.a, t.model, p)

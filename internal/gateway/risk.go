@@ -182,7 +182,7 @@ func classify(status int, m obj) *problem {
 	}
 	for _, v := range []string{"200108", "200109", "policy_block", "200114"} {
 		if hasCode(v) || strings.TrimSpace(msg) == v {
-			if v == "200114" && !negatedRestriction(msg) && accountSuspended(msg) {
+			if v == "200114" && explicitAccountBlock(e, d, m) {
 				return fail(403, "policy_block", "上游明确限制账号使用，需人工确认")
 			}
 			return fail(403, v, "上游限制了账号或模型服务，已暂停并等待人工确认")
@@ -263,6 +263,29 @@ func sessionDeadText(msg string) bool {
 	}
 	return false
 }
+
+// A generic inner message must not hide an account block in another
+// error envelope when scoping a 200114 to a single model or catalog.
+func explicitAccountBlock(parts ...obj) bool {
+	for _, part := range parts {
+		for _, key := range []string{"type", "message", "msg", "details", "detail", "error_description", "error"} {
+			text, ok := part[key].(string)
+			if !ok || negatedRestriction(text) {
+				continue
+			}
+			if accountSuspended(text) {
+				return true
+			}
+			for _, code := range []string{"200108", "200109", "policy_block"} {
+				if strings.TrimSpace(text) == code || strings.Contains(text, "["+code+"]") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func restrictedMessage(msg string) bool {
 	if negatedRestriction(msg) {
 		return false

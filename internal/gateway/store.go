@@ -661,6 +661,9 @@ func (g *gateway) saveLocked(a *account, d Account) error {
 	if a.Hold != d.Hold || d.Hold == "" && d.Failures == 0 && d.Reason == "" {
 		a.recoveryAttempts, a.nextRecoveryAt = 0, 0
 	}
+	if a.Access != d.Access || a.Office != d.Office || a.UA != d.UA {
+		a.catalogErr = nil
+	}
 	if a.UA != d.UA {
 		a.version++
 	}

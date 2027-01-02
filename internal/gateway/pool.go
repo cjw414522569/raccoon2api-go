@@ -33,6 +33,15 @@ func parseCatalog(data obj) map[string]obj {
 	}
 	return out
 }
+
+// Caller holds g.mu. Only the catalog is unavailable, not the account.
+func (a *account) catalogDeniedUntil(cfg Config) int64 {
+	if p := a.catalogErr; p != nil && p.Code == "catalog_denied" && cfg.ModelDeniedCooldown > 0 {
+		return a.catalogFinished.Add(time.Second-time.Nanosecond).Unix() + min(p.Wait, int64(cfg.ModelDeniedCooldown))
+	}
+	return 0
+}
+
 func (g *gateway) catalog(ctx context.Context, a *account, force bool) (map[string]obj, *problem) {
 	started := time.Now()
 	a.catalogMu.Lock()
@@ -58,9 +67,16 @@ func (g *gateway) catalog(ctx context.Context, a *account, force bool) (map[stri
 		}
 		return nil, localFailure(503, "outbound_stopped", "出站已停止，无可用缓存")
 	}
-	if p := a.blocked(time.Now().Unix(), false); p != nil {
+	now := time.Now().Unix()
+	if p := a.blocked(now, false); p != nil {
 		g.mu.Unlock()
 		return nil, p
+	}
+	if until := a.catalogDeniedUntil(g.cfg.Config); until > now {
+		blocked := *a.catalogErr
+		blocked.Local, blocked.Wait = true, until-now
+		g.mu.Unlock()
+		return nil, &blocked
 	}
 	if a.catalogFinished.After(started) && a.catalogErr != nil {
 		copy := *a.catalogErr
@@ -84,10 +100,14 @@ func (g *gateway) catalog(ctx context.Context, a *account, force bool) (map[stri
 	if p != nil {
 		g.penalize(a, p)
 		g.mu.Lock()
-		if a.version == version && ctx.Err() == nil && p.Status != 499 {
+		if a.version == version && (p.Code == "catalog_denied" || ctx.Err() == nil && p.Status != 499) {
 			copy := *p
 			a.catalogFinished = time.Now()
 			a.catalogErr = &copy
+			if p.Code == "catalog_denied" {
+				// Even a forced refresh of a fresh catalog must revoke it for routing.
+				a.models, a.fetched = nil, time.Time{}
+			}
 		}
 		g.mu.Unlock()
 		return nil, p
@@ -185,6 +205,9 @@ func (g *gateway) mergedCatalog(ctx context.Context, force bool, c Config) (map[
 		cat, p := g.catalog(ctx, a, force)
 		if p != nil {
 			g.penalize(a, p)
+			if view, ok := ctx.Value(catalogViewKey{}).(obj); ok && p.Code == "catalog_denied" {
+				view[a.UID] = obj{"error": p.Code, "retry_after": p.Wait}
+			}
 			if isPoolStopProblem(p) && (force || p.Code != "outbound_stopped") {
 				return nil, p
 			}

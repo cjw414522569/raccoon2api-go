@@ -457,7 +457,12 @@ async function change(path,data,show=false){
 }
 
 function badge(text,cls){const b=node('span',null,'badge '+cls);b.append(node('span',null,'dot'),document.createTextNode(text));return b}
-function accountStatus(x){
+function accountGroup(x){
+ if(x.disabled)return 'off'
+ const now=Date.now()/1000
+ return x.hold||x.storage_error||x.refresh_uncertain||x.quota_block||x.rate_until>now||x.cooldown_until>now||x.catalog_denied_until>now||activeModelCooldowns(x).length?'cool':'ok'
+}
+function accountStatus(x,active=activeModelCooldowns(x)){
  const now=Date.now()/1000
  if(x.storage_error)return badge('保存失败','red')
  if(x.hold==='review')return badge('待人工确认','red')
@@ -469,6 +474,8 @@ function accountStatus(x){
  if(x.rate_until>now)return badge('限流 '+fmtDur(Math.ceil(x.rate_until-now)),'amber')
  if(x.active_requests>=x.effective_max_concurrent||x.inflight>=x.effective_max_concurrent)return badge('并发已满','amber')
  if(x.cooldown_until>now){const left=Math.ceil(x.cooldown_until-now);const b=badge('冷却 '+fmtDur(left),'amber');if(x.reason)b.title=x.reason;return b}
+ if(x.catalog_denied_until>now)return badge('目录受限 · '+fmtDur(Math.ceil(x.catalog_denied_until-now)),'amber')
+ if(active.length)return badge(`模型冷却中 · ${active.length} 个`,'amber')
  return badge('运行中','green')
 }
 function fmtDur(s){
@@ -498,6 +505,22 @@ async function copyToClipboard(text){
 }
 function copyText(text,label){
  return copyToClipboard(text).then(()=>notice((label||'内容')+'已复制')).catch(()=>notice('复制失败，请手动复制','err'))
+}
+async function checkinAccount(a,assist){
+ notice('正在核对每日积分…')
+ const r=await api('accounts/checkin',{uid:a.uid})
+ await load()
+ if(assist){
+  const current=state.accounts.find(x=>x.uid===a.uid)
+  const bar=current&&claimAssistBar(current,false)
+  assist.replaceChildren(...(bar?[bar]:[]))
+ }
+ const status=r.data?.status
+ if(status==='claimed')return notice(r.ok?'每日积分已领取':'每日积分已领取，但余额刷新失败',r.ok?'ok':'err')
+ if(status==='manual_required')return notice('请点「滑块领积分」手动完成领取','err')
+ if(status==='unbound')return notice('请先绑定可信设备','err')
+ if(!r.ok)return inspect('签到结果',r)
+ notice(status==='pending'?'今日积分尚未开放，请稍后核对':'暂无可领取的每日积分')
 }
 function claimOfficialButton(x){
  return btn('滑块领积分',async()=>{
@@ -586,7 +609,7 @@ function activeModelCooldowns(a){
 }
 function modelHealth(a,detail=false){
  const box=node('div',null,'model-health'),active=activeModelCooldowns(a)
- if(!detail)box.append(accountStatus(a))
+ if(!detail)box.append(accountStatus(a,active))
  box.append(node('span',`近 10 分钟 429：${a.recent_429||0} 次`,'muted fs12'))
  for(const [model,until] of active.slice(0,detail?active.length:2)){
   const tag=badge(`${model} · 冷却 ${fmtDur(Math.max(1,Math.ceil(until-Date.now()/1000)))}`,'amber')
@@ -652,12 +675,15 @@ function edit(a){
  const bar=node('div',null,'bar')
  const act=(name,path,m={})=>btn(name,async()=>{
   const x=await api('accounts/'+path,{uid:a.uid,...m})
-  if(path==='test'||path==='checkin'){if(path==='checkin'){notice(x.status==='claimed'?'每日积分已领取':'尚未领取成功，可使用「滑块领积分」手动完成',x.status==='claimed'?'ok':'err');await load()}else{inspect(name+' · '+(a.nickname||a.uid),x);await load()}}
+  if(path==='test'){inspect(name+' · '+(a.nickname||a.uid),x);await load()}
   else{$('modal').close();await load();if(!x.ok)inspect(name+'结果',x);else notice('已完成：'+name)}
  })
- const assist=claimAssistBar(a,false);if(assist)f.append(assist)
- bar.append(act('测试连通性','test'),act('签到 / 领取积分','checkin'),act('刷新积分','credits'),...(!a.hold&&!(a.rate_until>Date.now()/1000)&&a.cooldown_until>Date.now()/1000?[act('解除冷却','clear-cooldown')]:[]),act(a.tasks_enabled?'暂停后台任务':'恢复后台任务','tasks',{enabled:!a.tasks_enabled}))
- if(a.can_probe_recover)bar.append(act('探测恢复','probe-recover'))
+ const assist=node('div'),claimBar=claimAssistBar(a,false)
+ if(claimBar)assist.append(claimBar)
+ f.append(assist)
+ bar.append(act('测试连通性','test'),btn('签到 / 领取积分',()=>checkinAccount(a,assist)),act('刷新积分','credits'),...(!a.hold&&!(a.rate_until>Date.now()/1000)&&a.cooldown_until>Date.now()/1000?[act('解除冷却','clear-cooldown')]:[]),act(a.tasks_enabled?'暂停后台任务':'恢复后台任务','tasks',{enabled:!a.tasks_enabled}))
+ if(a.hold==='review')bar.append(recoverAccountButton(a))
+ else if(a.can_probe_recover)bar.append(act('探测恢复','probe-recover'))
  if(a.recovery_attempts||a.last_recovered_at||a.next_recovery_at){
   const info=[`连续探测失败 ${a.recovery_attempts||0} 次`]
   if(a.next_recovery_at)info.push('下次可探测 '+fmtTime(a.next_recovery_at))
@@ -714,7 +740,7 @@ const SET_GROUPS=[
   {k:'images_enabled',t:'bool',label:'启用图像生成',desc:'允许图像生成模型请求'},
   {k:'include_upstream_hidden',t:'bool',label:'包含上游隐藏模型',desc:'拉取目录时包含上游标记为隐藏的模型'},
   {k:'credits_auto_claim',t:'bool',label:'自动刷新余额积分',desc:'仅定期查询积分余额；不包含每日签到领取（默认关闭）'},
-  {k:'checkin_auto',t:'bool',label:'自动每日签到领取',desc:'默认关闭；开启后定时自动尝试领取积分（无感验证直接成功），未成功的保留「滑块领积分」按钮'},
+  {k:'checkin_auto',t:'bool',label:'自动每日签到领取',desc:'默认关闭；开启后定时核对每日积分。自动直领需在任务中心另开服务端浏览器，需人工验证时可点「滑块领积分」'},
   {k:'json_stream_fallback',t:'bool',label:'完整 JSON 转 SSE',desc:'仅在 OpenAI 上游返回完整候选时转换，不会重新请求模型'},
   {k:'loop_guard',t:'bool',label:'循环输出保护',desc:'检测上游重复循环输出并中断返回 502'},
   {k:'log_max_entries',t:'int',min:100,max:100000,label:'日志最大存储条数',desc:'用量日志、审计/风险日志及自动补号日志的最大保留条数（默认 5000，范围 100–100000）'},
@@ -1324,7 +1350,7 @@ function modelLimitsEditor(cfg,dirty=()=>{}){
  }
  const denied=numeric(top,'模型服务拒绝冷却 (秒)',cfg.model_denied_cooldown_seconds??1800,86400)
  denied.dataset.k='model_denied_cooldown_seconds'
- top.append(node('span','200114 仅冷却当前模型，范围 0–86400 秒。设为 0 时改为暂停账号并等待人工审核。','muted fs12'))
+ top.append(node('span','200114 冷却当前模型或受限的模型目录，范围 0–86400 秒。设为 0 时改为暂停账号并等待人工审核。','muted fs12'))
  const add=(model='',limit={})=>{
   const row=node('div',null,'model-limit-row'),id=field(row,'模型 ID 或别名',model)
   id.placeholder='例如 raccoon-8c4485';id.spellcheck=false;id.required=true
@@ -1408,17 +1434,21 @@ function renderBudgets(v){
  ]),'添加账号后可在此单独设置限制。'))
  v.append(list)
 }
+function recoverAccountButton(a){
+ return btn('确认恢复',async()=>{
+  if(confirm('已在官方服务确认账号 '+a.uid+' 的限制解除？此操作将解除本地人工暂停，并记录恢复事件。'))
+   await change('accounts/recover',{uid:a.uid,confirm:true})
+ },'sm danger')
+}
 let showAudit=false
 async function renderRisks(v,seq){
- v.append(pageHeader('风险事件','账号受限后必须人工核实。重新导入和普通解除冷却均不会恢复受限账号。',[outboundButton()]))
+ v.append(pageHeader('风险事件','模型冷却仅影响列出的模型。待人工确认的账号须核实后单独恢复，重新导入和解除冷却不会解除人工暂停。',[outboundButton()]))
  const list=cardShell('账号保护状态','shield','续期次数按北京时间当天发出的续期请求统计。').card
  list.append(buildTable(['账号','状态','原因','发生时间','近 60 秒','今日','续期','操作'],state.accounts.map(a=>{
-  const action=a.hold==='review'?btn('确认恢复',async()=>{
-   if(confirm('已在官方服务确认账号 '+a.uid+' 的限制解除？此操作将解除本地人工暂停，并记录恢复事件。'))
-    await change('accounts/recover',{uid:a.uid,confirm:true})
-  },'sm danger'):a.can_probe_recover?btn('探测恢复',()=>change('accounts/probe-recover',{uid:a.uid}),'sm'):btn('管理',()=>edit(a),'sm')
+  const action=a.hold==='review'?recoverAccountButton(a):a.can_probe_recover?btn('探测恢复',()=>change('accounts/probe-recover',{uid:a.uid}),'sm'):btn('管理',()=>edit(a),'sm')
   const actions=node('div',null,'bar');actions.append(action);if(a.checkin_status==='manual_required')actions.append(claimOfficialButton(a));if(a.device_state==='unbound')actions.append(bindDeviceButton(a))
-  return [a.nickname||a.uid,accountStatus(a),a.reason||a.quota_block||'—',fmtTime(a.held_at),a.usage.minute,a.usage.today,a.usage.refreshes,actions]
+  const status=activeModelCooldowns(a).length?modelHealth(a):accountStatus(a)
+  return [a.nickname||a.uid,status,a.reason||a.quota_block||(a.catalog_denied_until>Date.now()/1000?'模型目录 200114':'—'),fmtTime(a.held_at),a.usage.minute,a.usage.today,a.usage.refreshes,actions]
  }),'暂无账号'))
  v.append(list)
  const maxLog=state.raccoon.log_max_entries||5000
@@ -1438,7 +1468,7 @@ async function renderRisks(v,seq){
  if(seq!==renderSeq||tab!=='risks')return
  const labels={review:'待人工确认',limited:'限流',login:'登录异常',credits:'积分不足',error:'调用异常',recovered:'已恢复',storage_error:'保存失败',outbound:'出站开关',request:'请求',image:'图片',auth:'认证',inference:'推理',points:'积分',refresh:'续期',catalog:'模型目录',alert:'告警',proxy:'代理测试',image_download:'图片下载',manual:'人工确认',balance:'余额恢复',reauthorized:'重新授权',storage:'账号保存恢复',auto_refresh:'续期探测成功',auto_probe:'冷却后探测成功'}
  card.append(buildTable(['时间','账号','事件','类型 / 原因','HTTP','耗时'],data.rows.map(r=>[
-  fmtTime(r.ts),r.account||'全局',labels[r.event]||r.event,(r.background?'后台 · ':'')+(r.event==='outbound'?(r.stopped?'停止':'恢复'):labels[r.kind]||labels[r.code]||r.code||'—'),r.status||'—',r.elapsed_ms==null?'—':r.elapsed_ms+' ms'
+  fmtTime(r.ts),r.account||'全局',labels[r.event]||r.event,(r.background?'后台 · ':'')+(r.event==='outbound'?(r.stopped?'停止':'恢复'):r.kind==='catalog'&&r.code==='200114'?'模型目录 · 200114':labels[r.kind]||labels[r.code]||r.code||'—'),r.status||'—',r.elapsed_ms==null?'—':r.elapsed_ms+' ms'
  ]),'暂无记录'))
  v.append(card)
 }
@@ -1479,9 +1509,9 @@ function accountLabel(account){
 }
 function checkinHistoryCard(history){
  const {card}=cardShell('每日签到历史','clock',`${history.today} · 北京时间 ${history.daily_time||'08:00'} 起自动核对。尝试次数包含手动核对，只有自动核对计入重试上限。`)
- const labels={claimed:['已领取','green'],manual_required:['待手动领取','amber'],failed:['失败','red']}
+ const labels={claimed:['已领取','green'],manual_required:['待手动领取','amber'],unbound:['待绑定设备','amber'],no_pending_claim:['暂无可领取积分','gray'],failed:['失败','red']}
  const rows=history.accounts.map(row=>[
-  accountLabel(row),badge(...(labels[row.status]||['待核对','gray'])),row.attempts,row.attempts?row.points:'—',fmtTime(row.updated_at),row.error||'—'
+  accountLabel(row),badge(...(labels[row.status]||['待核对','gray'])),row.attempts,row.status==='claimed'?row.points:'—',fmtTime(row.updated_at),row.error||'—'
  ])
  card.append(buildTable(['今日账号','状态','尝试次数','积分','更新时间','错误'],rows,'暂无账号。'))
  const days=history.days.map(day=>{
@@ -1492,6 +1522,19 @@ function checkinHistoryCard(history){
  })
  card.append(node('div','近日报表','strong mt16 mb10'),buildTable(['北京日期','核对账号','已领取','待手动领取','待核对','失败','已领取积分'],days,'尚无签到记录。'))
  return card
+}
+function probeSummary(accounts,submitted){
+ const reasons={review_required:'需人工审核',refresh_uncertain:'续期结果未知，请重新授权',login_required:'需重新授权',recovery_exhausted:'续期次数已用尽，请重新授权',paused:'账号或任务已暂停',outbound_stopped:'已停止出站',account_busy:'账号使用中',cooldown:'账号冷却中'}
+ const skipped=accounts.filter(a=>!a.can_probe_recover&&a.probe_block_reason!=='not_recoverable')
+ if(submitted&&!skipped.length)return
+ const f=modal(submitted?`已提交探测恢复 · ${submitted} 个账号`:'当前没有可探测恢复的账号')
+ const healthy=accounts.length-submitted-skipped.length
+ f.append(node('p',accounts.length?`无需探测 ${healthy} 个，跳过 ${skipped.length} 个。`:'尚未添加账号。'))
+ if(skipped.some(a=>a.hold==='review')){
+  f.append(node('p','人工审核账号不会自动恢复。请先在官方服务核实限制已解除，再逐个确认。','caution'))
+  f.append(btn('前往「风险事件」确认恢复',async()=>{$('modal').close();await switchTab('risks')},'sm'))
+ }
+ if(skipped.length)f.append(buildTable(['账号','跳过原因','异常记录'],skipped.map(a=>[accountLabel(a),reasons[a.probe_block_reason]||a.probe_block_reason||'不可探测',a.reason||'—'])))
 }
 async function renderJobs(v,seq){
  const all=(state.accounts||[]).filter(a=>a.enabled).map(a=>a.uid)
@@ -1506,9 +1549,13 @@ async function renderJobs(v,seq){
  // 1. Scheduled maintenance status table
  const {card:schedCard}=cardShell('定时维护任务总览','clock','修改下方频率保存后立即生效（调度器每 15 秒评估一次，无需重启服务）。')
  const runNow=(action,label)=>btn('立即执行',async()=>{
-  const uids=action==='probe-recover'?state.accounts.filter(a=>a.can_probe_recover).map(a=>a.uid):all
+  const accounts=action==='probe-recover'?(await api('state')).accounts:null
+  if(seq!==renderSeq||tab!=='jobs')return
+  const uids=accounts?accounts.filter(a=>a.can_probe_recover).map(a=>a.uid):all
+  if(accounts&&!uids.length)return probeSummary(accounts,0)
   if(!uids.length)throw Error('当前没有可执行该任务的账号')
   await api('jobs/start',{action,uids})
+  if(accounts&&seq===renderSeq&&tab==='jobs')probeSummary(accounts,uids.length)
   notice('已提交「'+label+'」批量任务（'+uids.length+' 个账号）')
   await render()
  },'sm')
@@ -1544,8 +1591,8 @@ async function renderJobs(v,seq){
   [
    node('span','核对每日积分','strong'),
    tasks.checkin?.enabled?badge('自动运行','green'):badge('未开启','gray'),
-   `北京时间 ${sch.checkin_daily_time||'08:00'} 起每 ${fmtCadence(sch.checkin_interval_seconds||60)} 扫描 · 重试 ${sch.checkin_retry_minutes||30} 分钟 · 最多 ${sch.checkin_max_attempts||5} 次/天`,
-   '需开启「自动每日签到领取」（默认关闭）；自动领未成功时才需手动滑块',
+   `北京时间 ${sch.checkin_daily_time||'08:00'} 起每 ${fmtCadence(sch.checkin_interval_seconds||60)} 扫描 · 重试 ${sch.checkin_retry_minutes||30} 分钟 · 每天最多 ${sch.checkin_max_attempts||5} 次（含首次） · 自动直领${cfg.checkin_auto&&cfg.checkin_auto_browser?'已开':'关闭'}`,
+   '自动核对未到账时按间隔重试，需人工验证可点「滑块领积分」。手动执行优先尝试浏览器直领',
    tasks.checkin?.last_run_at?fmtTime(tasks.checkin.last_run_at):'本次启动尚未触发',
    tasks.checkin?.next_run_at?fmtTime(tasks.checkin.next_run_at):(tasks.checkin?.enabled?'即将触发':'—'),
    runNow('checkin','核对每日积分')
@@ -1571,7 +1618,7 @@ async function renderJobs(v,seq){
  cfgCard.append(autoWrap)
  const checkinWrap=node('label',null,'inline-check mb10')
  const checkinCb=node('input');checkinCb.type='checkbox';checkinCb.checked=!!cfg.checkin_auto
- checkinWrap.append(checkinCb,document.createTextNode('开启自动每日签到领取（独立开关，默认关闭；到点自动尝试领取，未成功的保留手动领取按钮）'))
+ checkinWrap.append(checkinCb,document.createTextNode('开启自动每日签到领取（默认关闭；定时核对到账情况，自动直领需同时开启下方浏览器选项）'))
  cfgCard.append(checkinWrap)
  const checkinBrowserWrap=node('label',null,'inline-check mb10')
  const checkinBrowserCb=node('input');checkinBrowserCb.type='checkbox';checkinBrowserCb.checked=!!cfg.checkin_auto&&!!cfg.checkin_auto_browser
@@ -1857,7 +1904,7 @@ function renderHome(v){
  const enabledCount=a.filter(x=>!x.disabled).length
  const disabledCount=a.filter(x=>x.disabled).length
  const now=Date.now()/1000
- const coolingCount=a.filter(x=>!x.disabled&&(x.hold||x.storage_error||x.quota_block||x.cooldown_until>now)).length
+ const coolingCount=a.filter(x=>accountGroup(x)==='cool').length
  const healthyCount=Math.max(0,enabledCount-coolingCount)
  const known=a.filter(x=>x.balance?.available_points!=null)
  const stale=known.filter(x=>!x.credit_at||now-x.credit_at>3600)
@@ -2036,8 +2083,7 @@ async function render(){
   const si=node('input');si.type='search';si.placeholder='搜索昵称、UID、分组或备注…';si.value=accountFilter.q
   sb.append(si)
   const seg=node('div',null,'seg')
-  const now=()=>Date.now()/1000
-  const matchStatus=x=>accountFilter.status==='all'||(accountFilter.status==='ok'?!x.disabled&&!(x.hold||x.storage_error||x.quota_block||x.cooldown_until>now()):accountFilter.status==='cool'?(!x.disabled&&(x.hold||x.storage_error||x.quota_block||x.cooldown_until>now())):x.disabled)
+  const matchStatus=x=>accountFilter.status==='all'||accountFilter.status===accountGroup(x)
   const matchQ=x=>{const q=accountFilter.q.trim().toLowerCase();if(!q)return true;return [x.nickname,x.uid,x.group,x.note].some(val=>String(val||'').toLowerCase().includes(q))}
   const tableHost=node('div')
   const renderRows=()=>{
@@ -2074,15 +2120,9 @@ async function render(){
       notice('已删除账号 '+(x.nickname||x.uid))
      },'sm danger')
     )
+    if(x.hold==='review')ops.append(recoverAccountButton(x))
     if(x.checkin_status==='manual_required')ops.append(claimOfficialButton(x))
-    else ops.append(btn('签到',async()=>{
-     notice('正在尝试自动领取每日积分…')
-     const r=await api('accounts/checkin',{uid:x.uid})
-     await load()
-     const res=Array.isArray(r.results)?r.results.find(v=>v.uid===x.uid):r
-     if(res&&res.data&&res.data.status==='claimed')notice('每日积分已自动领取')
-     else notice('自动领取未完成，请点「滑块领积分」手动完成','err')
-    },'sm'))
+    else ops.append(btn('签到',()=>checkinAccount(x),'sm'))
     if(x.device_state==='unbound')ops.append(bindDeviceButton(x))
     return [cb,nameCell,modelHealth(x),balanceText(x),proxyLabel,conc,x.calls_hour||0,ops]
    })
@@ -2091,7 +2131,7 @@ async function render(){
   }
   selAll.onchange=()=>{if(selAll.checked)for(const x of visibleRows)chosen.add(x.uid);else for(const x of visibleRows)chosen.delete(x.uid);renderRows()}
   si.oninput=()=>{accountFilter.q=si.value;renderRows()}
-  for(const [k,t] of [['all','全部'],['ok','启用中'],['cool','受限 / 冷却'],['off','已停用']]){
+  for(const [k,t] of [['all','全部'],['ok','健康运行'],['cool','受限 / 冷却'],['off','已停用']]){
    const b=node('button',t,k===accountFilter.status?'on':'');b.type='button'
    b.onclick=()=>{accountFilter.status=k;seg.querySelectorAll('button').forEach(x=>x.className=x===b?'on':'');renderRows()}
    seg.append(b)
@@ -2141,6 +2181,8 @@ async function render(){
   let x=null,loadErr=''
   try{x=await api('models');loadErr=x.error?.message||''}catch(e){loadErr=e.message}
   if(seq!==renderSeq||tab!=='models')return
+  const denied=Object.entries(x?.catalogs||{}).filter(([,m])=>m.error==='catalog_denied')
+  if(denied.length)v.append(node('p','以下账号的模型目录受限（200114），暂不参与目录路由：'+denied.map(([uid,m])=>`${uid}（${fmtDur(m.retry_after)} 后可重试）`).join('、'),'caution'))
   if(x?.catalogs&&state.raccoon.outbound_stopped){
    const box=cardShell('离线目录 · 仅供查看','clock').card
    box.append(buildTable(['账号','来源','抓取时间','状态'],Object.entries(x.catalogs).map(([id,m])=>[id,({disk:'磁盘',memory:'内存',missing:'无缓存'})[m.source],m.fetched_at?new Date(m.fetched_at*1000).toLocaleString():'—',m.stale?'过期或缺失':'有效'])))
@@ -2331,7 +2373,7 @@ async function load(){
 
  const a=state.accounts||[]
  const enabledCount=a.filter(x=>!x.disabled).length
- const cooling=a.filter(x=>!x.disabled&&(x.hold||x.storage_error||x.quota_block||x.cooldown_until>Date.now()/1000)).length
+ const cooling=a.filter(x=>accountGroup(x)==='cool').length
  const known=a.filter(x=>x.balance?.available_points!=null),stale=known.filter(x=>!x.credit_at||Date.now()/1000-x.credit_at>3600)
  const points=Number(known.reduce((n,x)=>n+Number(x.balance.available_points),0).toFixed(2))
  const proxies=(state.proxy_slots||[]).filter(x=>x.enabled).length
